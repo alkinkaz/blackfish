@@ -57,8 +57,11 @@ from blackfish.cli.classes import ServiceOptions
     "--port",
     "-p",
     type=int,
-    default=8080,
-    help="Run server on the given port.",
+    default=None,
+    help=(
+        "Run server on the given port (default: 8080). For a Slurm profile, the"
+        " local port of the service's tunnel (default: any free port)."
+    ),
 )
 @click.option(
     "--api-key",
@@ -136,6 +139,9 @@ def run_speech_recognition(
 
     if options.mount is None:
         options.mount = profile.home_dir
+
+    if port is None and not isinstance(profile, SlurmProfile):
+        port = 8080
 
     container_config = SpeechRecognitionConfig(
         port=port,

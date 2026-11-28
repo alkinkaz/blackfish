@@ -628,3 +628,141 @@ class TestRefreshPingsBeforeJobCheck:
         assert status == ServiceStatus.STOPPED
         ping.assert_not_called()
         get_job.assert_not_called()
+
+
+class TestTunnelLocalPort:
+    """A Slurm service's tunnel binds the local port its caller asked for, or
+    any free port when none was asked for (#605)."""
+
+    def _service(self, **kwargs):
+        from uuid import UUID
+
+        from blackfish.server.job import JobScheduler
+        from blackfish.server.services.text_generation import TextGeneration
+
+        defaults = {
+            "id": UUID("2a7a8e62-40cc-4240-a825-463e5b11a81f"),
+            "name": "test-service",
+            "model": "meta-llama/Llama-3.1-8B-Instruct",
+            "profile": "default",
+            "host": "localhost",
+            "user": "alice",
+            "home_dir": "/home/alice/.blackfish",
+            "cache_dir": "/scratch/cache",
+            "scheduler": JobScheduler.Slurm,
+            "grace_period": 180,
+            "job_id": "1",
+            "port": None,
+        }
+        defaults.update(kwargs)
+        return TextGeneration(**defaults)
+
+    def _job(self):
+        from blackfish.server.job import JobState, SlurmJob
+
+        return SlurmJob(
+            job_id=1,
+            user="alice",
+            host="localhost",
+            data_dir="/tmp",
+            state=JobState.RUNNING,
+            node="node-1",
+            port=8616,
+        )
+
+    def _free_port(self):
+        import socket
+
+        with socket.socket() as s:
+            s.bind(("localhost", 0))
+            return s.getsockname()[1]
+
+    async def test_requested_port_is_bound(self):
+        port = self._free_port()
+        service = self._service(local_port=port)
+
+        with patch("blackfish.server.services.base.subprocess.check_output") as ssh:
+            await service.open_tunnel(job=self._job())
+
+        assert service.port == port
+        assert f"{port}:node-1:8616" in ssh.call_args[0][0]
+
+    async def test_no_requested_port_takes_a_free_one(self):
+        service = self._service(local_port=None)
+
+        with (
+            patch("blackfish.server.services.base.find_port", return_value=8123),
+            patch("blackfish.server.services.base.subprocess.check_output") as ssh,
+        ):
+            await service.open_tunnel(job=self._job())
+
+        assert service.port == 8123
+        assert "8123:node-1:8616" in ssh.call_args[0][0]
+
+    async def test_requested_port_in_use_raises(self):
+        import socket
+
+        from blackfish.server.services.base import TunnelPortInUseError
+
+        with socket.socket() as taken:
+            taken.bind(("localhost", 0))
+            taken.listen()
+            port = taken.getsockname()[1]
+            service = self._service(local_port=port)
+
+            with (
+                patch("blackfish.server.services.base.subprocess.check_output") as ssh,
+                pytest.raises(TunnelPortInUseError),
+            ):
+                await service.open_tunnel(job=self._job())
+
+        ssh.assert_not_called()
+        assert service.port is None
+
+    async def test_refresh_fails_the_service_when_the_port_is_taken(self):
+        from blackfish.server.services.base import ServiceStatus, TunnelPortInUseError
+
+        service = self._service(local_port=8950)
+
+        with (
+            patch.object(service, "get_job", return_value=self._job()),
+            patch.object(
+                service, "open_tunnel", side_effect=TunnelPortInUseError(8950)
+            ),
+            patch.object(service, "stop") as stop,
+        ):
+            status = await service.refresh(session=MagicMock(), http_client=MagicMock())
+
+        assert status == ServiceStatus.FAILED
+        stop.assert_called_once()
+        assert stop.call_args.kwargs == {"failed": True}
+
+    @pytest.mark.parametrize("port", [8950, None])
+    async def test_start_records_the_requested_port(self, tmp_path, port):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from blackfish.server.job import SlurmJobConfig
+        from blackfish.server.services.text_generation import TextGenerationConfig
+
+        service = self._service(host="hpc.example.com", job_id=None)
+        session = MagicMock(flush=AsyncMock())
+        submitted = SimpleNamespace(stdout=b"Submitted batch job 123\n")
+
+        with (
+            patch.object(service, "render_job_script", return_value="#!/bin/bash\n"),
+            patch(
+                "blackfish.server.services.base.remote.ssh",
+                AsyncMock(return_value=submitted),
+            ),
+            patch("blackfish.server.services.base.remote.scp", AsyncMock()),
+        ):
+            await service.start(
+                session,
+                SimpleNamespace(HOME_DIR=str(tmp_path)),
+                TextGenerationConfig(port=port),
+                SlurmJobConfig(name="test-service"),
+            )
+
+        assert service.job_id == "123"
+        assert service.local_port == port

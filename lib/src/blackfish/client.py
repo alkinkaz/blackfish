@@ -500,8 +500,10 @@ class Blackfish:
         container_options = _as_config_dict(container_config)
         job_options = _as_config_dict(job_config)
 
-        # Auto-assign port if not provided
-        if "port" not in container_options or container_options.get("port") is None:
+        # Auto-assign a local service's port if not provided
+        if container_options.get("port") is None and not isinstance(
+            profile, SlurmProfile
+        ):
             container_options["port"] = find_port()
 
         # Auto-populate model_dir and revision if not provided
