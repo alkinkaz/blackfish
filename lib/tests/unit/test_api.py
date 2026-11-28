@@ -1247,3 +1247,59 @@ class TestEnsureHealthy:
 
         with pytest.raises(dataclasses.FrozenInstanceError):
             spec.name = "other"  # type: ignore[misc]
+
+
+class TestLaunchServicePort:
+    """launch_service fills in a free port only for local services. A Slurm
+    service's port is the one its tunnel binds, so it stays unset unless the
+    caller asks for one (#605)."""
+
+    async def _container_config(self, bf, profile, port):
+        from unittest.mock import patch
+
+        captured = {}
+
+        async def fake_start(self, session, state, container_cfg, job_cfg):
+            captured["config"] = container_cfg
+
+        job_config = {"name": "t"} if profile.schema == "slurm" else {}
+        with (
+            patch("blackfish.client.deserialize_profile", return_value=profile),
+            patch("blackfish.client.find_port", return_value=8123),
+            patch(
+                "blackfish.server.services.text_generation.TextGeneration.start",
+                fake_start,
+            ),
+        ):
+            await bf.async_launch_service(
+                name="t",
+                image="text_generation",
+                model="openai/gpt-2",
+                profile_name=profile.name,
+                container_config={"revision": "abc", "model_dir": "/m", "port": port},
+                job_config=job_config,
+                auto_cleanup=False,
+            )
+        return captured["config"]
+
+    def _slurm(self):
+        from blackfish.server.models.profile import SlurmProfile
+
+        return SlurmProfile("cluster", "hpc.example.com", "alice", "/home", "/cache")
+
+    def _local(self):
+        from blackfish.server.models.profile import LocalProfile
+
+        return LocalProfile("default", "/home", "/cache")
+
+    async def test_slurm_without_port_leaves_it_unset(self, blackfish_client):
+        config = await self._container_config(blackfish_client, self._slurm(), None)
+        assert config.port is None
+
+    async def test_slurm_with_port_keeps_it(self, blackfish_client):
+        config = await self._container_config(blackfish_client, self._slurm(), 8950)
+        assert config.port == 8950
+
+    async def test_local_without_port_gets_a_free_one(self, blackfish_client):
+        config = await self._container_config(blackfish_client, self._local(), None)
+        assert config.port == 8123

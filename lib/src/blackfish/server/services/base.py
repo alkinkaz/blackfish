@@ -77,6 +77,14 @@ class ServiceLaunchError(Exception):
         return message
 
 
+class TunnelPortInUseError(Exception):
+    """The local port requested for a service's tunnel is taken."""
+
+    def __init__(self, port: int):
+        self.port = port
+        super().__init__(f"Port {port}, requested for the service's tunnel, is in use.")
+
+
 @dataclass
 class BaseConfig:
     port: Optional[int]
@@ -123,6 +131,7 @@ class Service(UUIDAuditBase):
 
     job_id: Mapped[Optional[str]]
     port: Mapped[Optional[int]]
+    local_port: Mapped[Optional[int]]
     status: Mapped[Optional[ServiceStatus]]
     time: Mapped[Optional[str]]
     ntasks_per_node: Mapped[Optional[int]]
@@ -222,6 +231,7 @@ class Service(UUIDAuditBase):
         await session.flush()  # set self.id
 
         if self.scheduler == JobScheduler.Slurm:
+            self.local_port = container_options.port
             script_path = Path(
                 os.path.join(app_config.HOME_DIR, "jobs", self.id.hex, "start.sh")
             )
@@ -508,7 +518,12 @@ class Service(UUIDAuditBase):
                 return ServiceStatus.TIMEOUT
             elif job.state == JobState.RUNNING:
                 if self.port is None:
-                    await self.open_tunnel(job=job)
+                    try:
+                        await self.open_tunnel(job=job)
+                    except TunnelPortInUseError as e:
+                        logger.error(f"Service {self.id}: {e} Stopping the service.")
+                        await self.stop(session, failed=True)
+                        return ServiceStatus.FAILED
                     # A tunnel was just opened, so any earlier result is stale.
                     pinged = False
                 if not pinged:
@@ -662,7 +677,14 @@ class Service(UUIDAuditBase):
                     " `job.node` is missing."
                 )
 
-            self.port = find_port()
+            if self.local_port is not None:
+                try:
+                    find_port(lower=self.local_port, upper=self.local_port + 1)
+                except OSError:
+                    raise TunnelPortInUseError(self.local_port) from None
+                self.port = self.local_port
+            else:
+                self.port = find_port()
             if self.port is None:
                 raise Exception(
                     f"Unable to find an available local port for service {self.id}."

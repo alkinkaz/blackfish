@@ -1490,3 +1490,51 @@ class TestServiceApiKey:
             result = cli_runner.invoke(main, cmd)
 
         assert "--api-key sk-secret" in result.output
+
+
+class TestRequestedPort:
+    """`--port` is requested only when typed: a Slurm service's tunnel binds it,
+    and takes any free port otherwise (#605). Local services keep 8080."""
+
+    def _container_config(self, cli_runner, profile, image, extra=()):
+        module = f"blackfish.cli.services.{image.replace('-', '_')}"
+        model = "openai/gpt-2" if image == "text-generation" else "openai/whisper-tiny"
+        cmd = ["run", "-p", profile.name, image, model, *extra]
+        with (
+            patch(
+                "blackfish.server.models.profile.deserialize_profile",
+                return_value=profile,
+            ),
+            patch(f"{module}.get_models", return_value=[model]),
+            patch(f"{module}.get_revisions", return_value=["abc123"]),
+            patch(f"{module}.get_latest_commit", return_value="abc123"),
+            patch(f"{module}.get_model_dir", return_value="/path/to/model"),
+            patch(f"{module}.api.post") as mock_post,
+        ):
+            mock_post.return_value = Mock(ok=True, json=lambda: {"id": "x"})
+            result = cli_runner.invoke(main, cmd)
+        assert result.exit_code == 0, result.output
+        return mock_post.call_args[1]["json"]["container_config"]
+
+    @pytest.mark.parametrize("image", ["text-generation", "speech-recognition"])
+    def test_slurm_without_port_requests_none(
+        self, cli_runner, mock_config, slurm_profile, image
+    ):
+        config = self._container_config(cli_runner, slurm_profile, image)
+        assert config["port"] is None
+
+    @pytest.mark.parametrize("image", ["text-generation", "speech-recognition"])
+    def test_slurm_with_port_requests_it(
+        self, cli_runner, mock_config, slurm_profile, image
+    ):
+        config = self._container_config(
+            cli_runner, slurm_profile, image, extra=["--port", "8950"]
+        )
+        assert config["port"] == 8950
+
+    @pytest.mark.parametrize("image", ["text-generation", "speech-recognition"])
+    def test_local_without_port_keeps_8080(
+        self, cli_runner, mock_config, local_profile, image
+    ):
+        config = self._container_config(cli_runner, local_profile, image)
+        assert config["port"] == 8080
