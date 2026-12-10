@@ -87,6 +87,64 @@ class TestCloseTunnel:
         mock_proc.kill.assert_called_once()
         assert service.port is None
 
+    async def test_close_tunnel_cancels_forward_in_ssh_master(self, session):
+        """A tunnel joined to the user's ssh ControlMaster is cancelled, not killed."""
+        service = Service(port=8080, host="della.princeton.edu", user="tom123")
+        job = MagicMock(node="della-h3401", port=5432)
+
+        mock_conn = MagicMock()
+        mock_conn.laddr.port = 8080
+
+        mock_proc = MagicMock()
+        mock_proc.info.get.return_value = "ssh"
+        mock_proc.pid = 1234
+        mock_proc.cmdline.return_value = ["ssh: /home/tom123/.ssh/cm-della [mux]", ""]
+        mock_proc.net_connections.return_value = [mock_conn]
+
+        with (
+            patch("blackfish.server.services.base.psutil.process_iter") as mock_iter,
+            patch("blackfish.server.services.base.subprocess.run") as mock_run,
+        ):
+            mock_iter.return_value = [mock_proc]
+            mock_run.return_value = MagicMock(returncode=0)
+            await service.close_tunnel(session, job=job)
+
+        mock_proc.kill.assert_not_called()
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0] == [
+            "ssh",
+            "-O",
+            "cancel",
+            "-L",
+            "8080:della-h3401:5432",
+            "tom123@della.princeton.edu",
+        ]
+        assert service.port is None
+
+    async def test_close_tunnel_never_kills_ssh_master(self, session):
+        """Without the job's node and port, a master holding the tunnel is left running."""
+        service = Service(port=8080, host="della.princeton.edu", user="tom123")
+
+        mock_conn = MagicMock()
+        mock_conn.laddr.port = 8080
+
+        mock_proc = MagicMock()
+        mock_proc.info.get.return_value = "ssh"
+        mock_proc.pid = 1234
+        mock_proc.cmdline.return_value = ["ssh: /home/tom123/.ssh/cm-della [mux]", ""]
+        mock_proc.net_connections.return_value = [mock_conn]
+
+        with (
+            patch("blackfish.server.services.base.psutil.process_iter") as mock_iter,
+            patch("blackfish.server.services.base.subprocess.run") as mock_run,
+        ):
+            mock_iter.return_value = [mock_proc]
+            await service.close_tunnel(session)
+
+        mock_proc.kill.assert_not_called()
+        mock_run.assert_not_called()
+        assert service.port is None
+
     async def test_close_tunnel_skips_non_ssh_processes(self, session):
         """Test that close_tunnel only considers ssh processes."""
         service = Service(port=8080)
