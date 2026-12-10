@@ -121,6 +121,48 @@ class TestCloseTunnel:
         ]
         assert service.port is None
 
+    async def test_close_tunnel_fetches_node_and_port_of_a_job_no_longer_running(
+        self, session
+    ):
+        """A failed job was fetched without its node and port; they are looked up to cancel the forward."""
+        from blackfish.server.job import SlurmJob
+
+        service = Service(port=8080, host="della.princeton.edu", user="tom123")
+        job = SlurmJob(
+            job_id=1,
+            user="tom123",
+            host="della.princeton.edu",
+            name="llm",
+            data_dir="/d",
+        )
+
+        async def fetch_node():
+            job.node = "della-h3401"
+
+        async def fetch_port():
+            job.port = 5432
+
+        mock_conn = MagicMock()
+        mock_conn.laddr.port = 8080
+        mock_proc = MagicMock()
+        mock_proc.info.get.return_value = "ssh"
+        mock_proc.pid = 1234
+        mock_proc.cmdline.return_value = ["ssh: /home/tom123/.ssh/cm-della [mux]", ""]
+        mock_proc.net_connections.return_value = [mock_conn]
+
+        with (
+            patch("blackfish.server.services.base.psutil.process_iter") as mock_iter,
+            patch("blackfish.server.services.base.subprocess.run") as mock_run,
+            patch.object(job, "fetch_node", side_effect=fetch_node),
+            patch.object(job, "fetch_port", side_effect=fetch_port),
+        ):
+            mock_iter.return_value = [mock_proc]
+            mock_run.return_value = MagicMock(returncode=0)
+            await service.close_tunnel(session, job=job)
+
+        mock_proc.kill.assert_not_called()
+        assert mock_run.call_args.args[0][4] == "8080:della-h3401:5432"
+
     async def test_close_tunnel_never_kills_ssh_master(self, session):
         """Without the job's node and port, a master holding the tunnel is left running."""
         service = Service(port=8080, host="della.princeton.edu", user="tom123")

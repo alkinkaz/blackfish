@@ -737,6 +737,13 @@ class Service(UUIDAuditBase):
             for c in cs:
                 if c.laddr.port == self.port:
                     if self._is_ssh_master(p):
+                        # A job no longer running (failed, or cancelled just now) was fetched without
+                        # its node and port, which only a change to running fills in
+                        if isinstance(job, SlurmJob) and (
+                            job.node is None or job.port is None
+                        ):
+                            await job.fetch_node()
+                            await job.fetch_port()
                         self._cancel_forward(job, pid)
                         self.port = None
                         return
