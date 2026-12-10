@@ -381,7 +381,7 @@ class Service(UUIDAuditBase):
             await job.cancel()
 
         if self.scheduler == JobScheduler.Slurm:
-            await self.close_tunnel(session)
+            await self.close_tunnel(session, job=job)
 
         if timeout:
             self.status = ServiceStatus.TIMEOUT
@@ -701,7 +701,7 @@ class Service(UUIDAuditBase):
             logger.error("Service job scheduler variety should be Slurm.")
             raise NotImplementedError
 
-    async def close_tunnel(self, session: AsyncSession) -> None:
+    async def close_tunnel(self, session: AsyncSession, job: Job | None = None) -> None:
         """Kill the ssh tunnel connecting to the API. Assumes attached to session.
 
         Finds all processes named "ssh" and kills any associated with the service's local port.
@@ -736,6 +736,10 @@ class Service(UUIDAuditBase):
                 continue
             for c in cs:
                 if c.laddr.port == self.port:
+                    if self._is_ssh_master(p):
+                        self._cancel_forward(job, pid)
+                        self.port = None
+                        return
                     try:
                         p.kill()
                         logger.info(f"Closed tunnel on port {self.port} (pid={pid})")
@@ -750,6 +754,57 @@ class Service(UUIDAuditBase):
             f"Failed to close tunnel on port {self.port}. Setting port to None."
         )
         self.port = None
+
+    @staticmethod
+    def _is_ssh_master(p: psutil.Process) -> bool:
+        """Whether `p` is an ssh ControlMaster, which `open_tunnel`'s ssh joins
+        when the user's ssh config shares connections."""
+        try:
+            cmdline = p.cmdline()
+        except psutil.Error:
+            return False
+        title = cmdline[0] if cmdline else ""
+        return (
+            isinstance(title, str)
+            and title.startswith("ssh: ")
+            and title.endswith("[mux]")
+        )
+
+    def _cancel_forward(self, job: Job | None, pid: int) -> None:
+        """Drop the service's forward from the ssh master `pid` holding it, leaving
+        the master and the user's other sessions through it running."""
+        node, remote_port = getattr(job, "node", None), getattr(job, "port", None)
+        if node is None or remote_port is None:
+            logger.warning(
+                f"Tunnel on port {self.port} is held by the ssh master (pid={pid}), and"
+                " the job's node and port are unknown; leaving it open."
+            )
+            return
+        destination = (
+            f"{self.user}@{node}"
+            if self.host == "localhost"
+            else f"{self.user}@{self.host}"
+        )
+        result = subprocess.run(
+            [
+                "ssh",
+                "-O",
+                "cancel",
+                "-L",
+                f"{self.port}:{node}:{remote_port}",
+                destination,
+            ],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            logger.info(f"Closed tunnel on port {self.port} in ssh master (pid={pid})")
+        else:
+            logger.warning(
+                f"Failed to cancel the forward on port {self.port} in ssh master"
+                f" (pid={pid}): {result.stderr.decode(errors='replace').strip()}"
+            )
 
     async def get_job(self, verbose: bool = False) -> Job | None:
         """Fetch the job backing the service."""
